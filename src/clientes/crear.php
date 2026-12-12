@@ -415,11 +415,19 @@ try {
     $_SESSION['msg'] = $mensajeRegistro;
     header('Location: ../dashboard.php?vista=' . $vistaRedirect);
     exit;
-} catch (Exception $e) {
-    if ($pdo->inTransaction()) {
-        $pdo->rollBack();
+} catch (Throwable $e) {
+    // Fallo de conexion perdida durante la peticion (2006/2013/2002): es transitorio y reintentable.
+    $codigoDb = ($e instanceof PDOException) ? (int)($e->errorInfo[1] ?? 0) : 0;
+    $esTransitorio = in_array($codigoDb, [2002, 2006, 2013], true);
+
+    try {
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+    } catch (Throwable $inner) {
+        // Conexion perdida: no se puede revertir, el servidor lo hara al cerrar la sesion.
     }
-    if ($operationId !== '') {
+    if ($operationId !== '' && !$esTransitorio) {
         try {
             $stmtErr = $pdo->prepare("UPDATE clientes_sync_operaciones SET estado = 'error' WHERE operation_id = ?");
             $stmtErr->execute([$operationId]);
@@ -427,14 +435,21 @@ try {
             // Ignorar error secundario.
         }
     }
+    error_log('crear_cliente fallo: ' . get_class($e) . ': ' . $e->getMessage()
+        . ' en ' . basename($e->getFile()) . ':' . $e->getLine());
+
     if ($expectsJson) {
-        cliente_crear_json_response(500, [
+        cliente_crear_json_response($esTransitorio ? 503 : 500, [
             'ok' => false,
-            'message' => 'Error al registrar cliente',
-            'error' => $e->getMessage()
+            'retryable' => $esTransitorio,
+            'message' => $esTransitorio
+                ? 'Servicio temporalmente no disponible. Intenta de nuevo.'
+                : 'Error al registrar cliente'
         ]);
     }
-    $_SESSION['msg'] = 'Error al registrar: ' . $e->getMessage();
+    $_SESSION['msg'] = $esTransitorio
+        ? 'Servicio temporalmente no disponible. Intenta de nuevo en unos minutos.'
+        : 'Error al registrar el cliente. Contacte a soporte si el problema persiste.';
     header('Location: ../dashboard.php?vista=form_cliente');
     exit;
 }

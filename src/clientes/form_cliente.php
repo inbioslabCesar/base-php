@@ -820,44 +820,88 @@ document.addEventListener('DOMContentLoaded', function() {
         if (!resp.ok || !data || data.ok !== true) {
             var err = new Error((data && data.message) ? data.message : 'Fallo de sincronizacion de pacientes');
             err.httpStatus = resp.status;
+            err.retryable = !!(data && data.retryable === true);
             throw err;
         }
         return data;
     }
 
+    var syncEnCurso = false;
+    var SYNC_PAUSA_MS = 400;
+    var SYNC_MAX_REINTENTOS = 5;
+
+    function sleepMs(ms) {
+        return new Promise(function (resolve) { setTimeout(resolve, ms); });
+    }
+
+    // Fallo transitorio: red caida, 5xx o 503 del servidor (p. ej. MySQL no disponible).
+    function esErrorTransitorio(err) {
+        var status = Number(err && err.httpStatus ? err.httpStatus : 0);
+        if (err && err.retryable === true) {
+            return true;
+        }
+        if (status === 0) {
+            return true; // fetch rechazado (red) o respuesta no HTTP
+        }
+        return status >= 500;
+    }
+
     async function syncQueue() {
-        var stats = { ok: 0, error: 0, conflict: 0 };
+        var stats = { ok: 0, error: 0, conflict: 0, abortado: false };
+        if (syncEnCurso) {
+            return stats; // evita ejecuciones simultaneas (carga, evento online y clic)
+        }
         if (!navigator.onLine) {
             await refreshStatus();
             return stats;
         }
-        var pending = await getPending();
-        if (!pending.length) {
-            await refreshStatus();
-            return stats;
-        }
-        for (var i = 0; i < pending.length; i++) {
-            var rec = pending[i];
-            try {
-                await sendPayload(rec.payload || {});
-                await deleteRecord(rec.operation_id);
-                stats.ok += 1;
-            } catch (err) {
-                var isConflict = Number(err && err.httpStatus ? err.httpStatus : 0) === 409
-                    && /conflicto|desfasada|version/i.test(String(err && err.message ? err.message : ''));
-                rec.status = isConflict ? 'conflict' : 'error';
-                rec.retries = Number(rec.retries || 0) + 1;
-                rec.last_error = String(err && err.message ? err.message : 'Error de sincronizacion');
-                await updateRecord(rec);
-                if (isConflict) {
-                    stats.conflict += 1;
-                } else {
+        syncEnCurso = true;
+        try {
+            var pending = await getPending();
+            if (!pending.length) {
+                await refreshStatus();
+                return stats;
+            }
+            for (var i = 0; i < pending.length; i++) {
+                var rec = pending[i];
+                if (Number(rec.retries || 0) >= SYNC_MAX_REINTENTOS && rec.status === 'error') {
                     stats.error += 1;
+                    continue; // agotó reintentos: requiere revision manual
+                }
+                try {
+                    await sendPayload(rec.payload || {});
+                    await deleteRecord(rec.operation_id);
+                    stats.ok += 1;
+                } catch (err) {
+                    if (esErrorTransitorio(err)) {
+                        // El servidor/BD no esta disponible: no quemar reintentos ni seguir golpeando.
+                        rec.last_error = 'Servidor no disponible, se reintentara: '
+                            + String(err && err.message ? err.message : '');
+                        await updateRecord(rec);
+                        stats.abortado = true;
+                        break;
+                    }
+                    var isConflict = Number(err && err.httpStatus ? err.httpStatus : 0) === 409
+                        && /conflicto|desfasada|version/i.test(String(err && err.message ? err.message : ''));
+                    rec.status = isConflict ? 'conflict' : 'error';
+                    rec.retries = Number(rec.retries || 0) + 1;
+                    rec.last_error = String(err && err.message ? err.message : 'Error de sincronizacion');
+                    await updateRecord(rec);
+                    if (isConflict) {
+                        stats.conflict += 1;
+                    } else {
+                        stats.error += 1;
+                    }
+                }
+                if (i < pending.length - 1) {
+                    await sleepMs(SYNC_PAUSA_MS);
                 }
             }
+            await refreshStatus();
+            return stats;
+        } finally {
+            syncEnCurso = false;
         }
-        await refreshStatus();
-        return stats;
     }
 
     function collectPayloadFromForm() {
@@ -902,6 +946,10 @@ document.addEventListener('DOMContentLoaded', function() {
     syncBtn.addEventListener('click', function () {
         syncQueue()
             .then(function (stats) {
+                if (stats.abortado) {
+                    showToast('Servidor no disponible. Los pacientes siguen en cola; reintenta en unos minutos.', 'warning');
+                    return;
+                }
                 if (stats.conflict > 0) {
                     showToast('Sincronizacion parcial: ' + stats.ok + ' ok, ' + stats.conflict + ' conflicto(s). Revisar cola.', 'warning');
                     return;
