@@ -1,6 +1,6 @@
 <?php
 // Configuracion para FARLAB
-define('DB_HOST', 'localhost');
+define('DB_HOST', '127.0.0.1');
 // Temporal: usar misma base operativa que otras empresas hasta completar migracion de FARLAB.
 define('DB_NAME', 'u330560936_farlab_bd');
 define('DB_USER', 'u330560936_farlab');
